@@ -32,7 +32,6 @@ import ratpack.func.Types;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -100,33 +99,29 @@ public class DefaultParallelBatch<T> implements ParallelBatch<T> {
   }
 
   private static <T> Operation forEach(Iterable<? extends Promise<T>> promises, Action<? super Execution> execInit, BiAction<? super Integer, ? super T> consumer) {
-    AtomicReference<Throwable> error = new AtomicReference<>();
-    AtomicBoolean done = new AtomicBoolean();
-    AtomicInteger wip = new AtomicInteger();
-
     return Promise.async(d -> {
+      AtomicReference<Throwable> error = new AtomicReference<>();
+      // The extra 1 is held by the loop starting the forks, so the count can't reach 0 before the last fork starts.
+      AtomicInteger wip = new AtomicInteger(1);
+      Runnable release = () -> {
+        if (wip.decrementAndGet() == 0) {
+          Throwable t = error.get();
+          if (t == null) {
+            d.success(null);
+          } else {
+            d.error(t);
+          }
+        }
+      };
+
       int i = 0;
-      Iterator<? extends Promise<T>> iterator = promises.iterator();
-      while (iterator.hasNext()) {
-        Promise<T> promise = iterator.next();
+      for (Promise<T> promise : promises) {
         final int finalI = i++;
         wip.incrementAndGet();
-        if (!iterator.hasNext()) {
-          done.set(true);
-        }
 
         Execution.fork()
           .onStart(execInit)
-          .onComplete(e -> {
-            if (wip.decrementAndGet() == 0 && done.get()) {
-              Throwable t = error.get();
-              if (t == null) {
-                d.success(null);
-              } else {
-                d.error(t);
-              }
-            }
-          })
+          .onComplete(e -> release.run())
           .start(e -> {
             //noinspection ThrowableResultOfMethodCallIgnored
             if (error.get() == null) {
@@ -147,9 +142,7 @@ public class DefaultParallelBatch<T> implements ParallelBatch<T> {
             }
           });
       }
-      if (i == 0) {
-        d.success(null);
-      }
+      release.run();
     }).operation();
   }
 
@@ -159,33 +152,38 @@ public class DefaultParallelBatch<T> implements ParallelBatch<T> {
     return new BufferingPublisher<>(Action.noop(), write -> {
       return new Subscription() {
         volatile boolean cancelled;
-        volatile boolean complete;
-        final AtomicLong finished = new AtomicLong();
-        volatile long started;
+        boolean exhausted;
+        // The extra 1 is held until the iterator is exhausted, so the count can't reach 0 before the last fork starts.
+        final AtomicLong wip = new AtomicLong(1);
+
+        private void release() {
+          if (wip.decrementAndGet() == 0 && !cancelled) {
+            write.complete();
+          }
+        }
+
+        private void exhausted() {
+          if (!exhausted) {
+            exhausted = true;
+            release();
+          }
+        }
 
         @Override
         public void request(long n) {
           while (n-- > 0 && !cancelled) {
-            if (iterator.hasNext()) {
-              ++started;
-              Promise<T> promise = iterator.next();
-              if (!iterator.hasNext()) {
-                complete = true;
-              }
-              Execution.fork()
-                .onStart(execInit)
-                .onComplete(e -> {
-                  long finished = this.finished.incrementAndGet();
-                  if (finished == started && complete && !cancelled) {
-                    write.complete();
-                  }
-                })
-                .start(e -> promise.onError(write::error).then(write::item));
-            } else {
-              if (started == 0) {
-                write.complete();
-              }
+            if (!iterator.hasNext()) {
+              exhausted();
               return;
+            }
+            Promise<T> promise = iterator.next();
+            wip.incrementAndGet();
+            Execution.fork()
+              .onStart(execInit)
+              .onComplete(e -> release())
+              .start(e -> promise.onError(write::error).then(write::item));
+            if (!iterator.hasNext()) {
+              exhausted();
             }
           }
         }
