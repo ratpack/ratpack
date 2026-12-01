@@ -235,6 +235,7 @@ public class DefaultReadWriteAccess implements ReadWriteAccess {
         resetQueue();
         if (!queue.isEmpty()) {
           if (drainQueue(queue)) {
+            requeue(queue);
             return;
           }
         }
@@ -244,6 +245,17 @@ public class DefaultReadWriteAccess implements ReadWriteAccess {
         drain();
       }
     }
+  }
+
+  // Nothing polls the detached queue again, so move its leftovers to the live queue.
+  // The write may have finished already, so drain again.
+  private void requeue(Queue<Access<?>> detached) {
+    Access<?> access = detached.poll();
+    while (access != null) {
+      addToQueue(access);
+      access = detached.poll();
+    }
+    drain();
   }
 
   private void resetQueue() {
@@ -277,7 +289,7 @@ public class DefaultReadWriteAccess implements ReadWriteAccess {
   private void addToQueue(Access<?> access) {
     Queue<Access<?>> queue = getQueue();
     if (queue == null) {
-      queue = new ConcurrentLinkedQueue<>();
+      queue = newQueue();
       queue.add(access);
       if (!casQueue(null, queue)) {
         addToQueue(access);
@@ -288,6 +300,10 @@ public class DefaultReadWriteAccess implements ReadWriteAccess {
         addToQueue(access);
       }
     }
+  }
+
+  Queue<Access<?>> newQueue() {
+    return new ConcurrentLinkedQueue<>();
   }
 
   @SuppressWarnings("unchecked")
