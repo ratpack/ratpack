@@ -78,6 +78,32 @@ class BatchSpec extends BaseRatpackSpec {
     result == (1..9).collect { "Promise ${it}".toString() }
   }
 
+  def "parallel forEach operation can be executed more than once"() {
+    given:
+    def attempts = new AtomicInteger()
+    def failsOnFirstAttempt = Promise.sync {
+      if (attempts.getAndIncrement() == 0) {
+        throw new RuntimeException("first attempt")
+      }
+      1
+    }
+    def values = new ConcurrentLinkedQueue()
+    def operation = ParallelBatch.of(failsOnFirstAttempt, Promise.value(2)).forEach { i, v -> values << v }
+
+    when:
+    exec.execute(operation)
+
+    then:
+    thrown RuntimeException
+
+    when:
+    values.clear()
+    exec.execute(operation)
+
+    then:
+    values.sort() == [1, 2]
+  }
+
   def "yield failure parallel"() {
     given:
     def handles = new ConcurrentLinkedQueue<Runnable>()
