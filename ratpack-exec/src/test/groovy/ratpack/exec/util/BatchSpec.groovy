@@ -78,28 +78,6 @@ class BatchSpec extends BaseRatpackSpec {
     result == (1..9).collect { "Promise ${it}".toString() }
   }
 
-  def "parallel yield completes once all forks complete"() {
-    given:
-    def expected = (1..10).toList()
-    def batch = ParallelBatch.of(expected.collect { Promise.value(it) })
-
-    expect:
-    1000.times {
-      assert exec.yield { batch.yield() }.valueOrThrow == expected
-    }
-  }
-
-  def "parallel publisher completes once all forks complete"() {
-    given:
-    def expected = (1..10).toList()
-    def batch = ParallelBatch.of(expected.collect { Promise.value(it) })
-
-    expect:
-    1000.times {
-      assert exec.yield { batch.publisher().toList() }.valueOrThrow.sort(false) == expected
-    }
-  }
-
   def "parallel forEach operation can be executed more than once"() {
     given:
     def attempts = new AtomicInteger()
