@@ -20,6 +20,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
+import io.netty.channel.group.ChannelGroup;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
@@ -75,8 +76,10 @@ public class NettyHandlerAdapter extends ChannelInboundHandlerAdapter {
   private final Clock clock;
   private final Duration idleTimeout;
   private final ServerConfig serverConfig;
+  private final AtomicBoolean stopping;
 
-  public NettyHandlerAdapter(Registry serverRegistry, Handler handler) {
+  public NettyHandlerAdapter(Registry serverRegistry, Handler handler, AtomicBoolean stopping) {
+    this.stopping = stopping;
     this.serverConfig = serverRegistry.get(ServerConfig.class);
     this.handlers = ChainHandler.unpack(handler);
     this.serverRegistry = serverRegistry;
@@ -138,6 +141,13 @@ public class NettyHandlerAdapter extends ChannelInboundHandlerAdapter {
   }
 
   private void handleRequest(ChannelHandlerContext ctx, HttpRequest request, ChannelState state) {
+    if (stopping.get()) {
+      // The server is stopping and services may already be stopped: a request
+      // arriving on a kept-alive connection must not reach the handler chain.
+      ReferenceCountUtil.release(request);
+      sendError(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE);
+      return;
+    }
     state.requestedNextRequest = false;
     if (state.responseTransmitter == null) {
       newRequest(ctx, request, state);
@@ -217,7 +227,8 @@ public class NettyHandlerAdapter extends ChannelInboundHandlerAdapter {
       request,
       nettyHeaders,
       state.requestBody,
-      () -> onResponseSent(ctx, state)
+      () -> onResponseSent(ctx, state),
+      stopping
     );
 
     DefaultContext.RequestConstants requestConstants = new DefaultContext.RequestConstants(
@@ -255,6 +266,18 @@ public class NettyHandlerAdapter extends ChannelInboundHandlerAdapter {
   private void onResponseSent(ChannelHandlerContext ctx, ChannelState state) {
     state.idleTimeout.reset();
     state.responseTransmitter = null;
+    if (stopping.get()) {
+      Queue<Object> queued = state.messageQueue;
+      state.messageQueue = null;
+      if (queued != null) {
+        Object next;
+        while ((next = queued.poll()) != null) {
+          ReferenceCountUtil.release(next);
+        }
+      }
+      ctx.close();
+      return;
+    }
     Queue<Object> queue = state.messageQueue;
     if (queue != null) {
       while (true) {
@@ -400,6 +423,20 @@ public class NettyHandlerAdapter extends ChannelInboundHandlerAdapter {
     ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
   }
 
+  /**
+   * Closes every tracked connection that has no request in progress. Connections
+   * with a request in flight are left alone; their response is sent with
+   * {@code Connection: close} and the connection is closed once it is written.
+   */
+  static void closeIdleChannels(ChannelGroup channels) {
+    for (Channel channel : channels) {
+      ChannelState state = channel.attr(ChannelState.KEY).get();
+      if (state == null || state.responseTransmitter == null) {
+        channel.close();
+      }
+    }
+  }
+
   private static ChannelState state(ChannelHandlerContext ctx) {
     return ctx.channel().attr(ChannelState.KEY).get();
   }
@@ -417,7 +454,8 @@ public class NettyHandlerAdapter extends ChannelInboundHandlerAdapter {
     @Nullable
     Action<Object> rawSubscriber;
 
-    ResponseTransmitter responseTransmitter;
+    // Volatile: read by the stopping thread to tell idle connections from in-flight ones
+    volatile ResponseTransmitter responseTransmitter;
 
     RequestBody requestBody;
 

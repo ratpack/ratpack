@@ -21,6 +21,8 @@ import com.google.common.reflect.TypeToken;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.*;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpRequestDecoder;
@@ -32,6 +34,7 @@ import io.netty.util.AttributeKey;
 import io.netty.util.Mapping;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ResourceLeakDetector;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ratpack.config.ConfigObject;
@@ -56,6 +59,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static ratpack.func.Exceptions.uncheck;
 
@@ -82,6 +86,8 @@ public class DefaultRatpackServer implements RatpackServer {
     private final ExecController execController;
     private final boolean useSsl;
     private final DefaultRatpackServer.ApplicationState applicationState;
+    private final ChannelGroup childChannels;
+    private final AtomicBoolean stopping;
     private final CountDownLatch stopLatch = new CountDownLatch(1);
 
     private final boolean inheritedExecController;
@@ -92,7 +98,9 @@ public class DefaultRatpackServer implements RatpackServer {
       ExecController execController,
       boolean inheritedExecController,
       boolean useSsl,
-      DefaultRatpackServer.ApplicationState applicationState
+      DefaultRatpackServer.ApplicationState applicationState,
+      ChannelGroup childChannels,
+      AtomicBoolean stopping
     ) {
       this.boundAddress = boundAddress;
       this.channel = channel;
@@ -100,6 +108,8 @@ public class DefaultRatpackServer implements RatpackServer {
       this.inheritedExecController = inheritedExecController;
       this.useSsl = useSsl;
       this.applicationState = applicationState;
+      this.childChannels = childChannels;
+      this.stopping = stopping;
     }
   }
 
@@ -161,6 +171,8 @@ public class DefaultRatpackServer implements RatpackServer {
         .numThreads(serverConfig.getThreads())
         .build()
       );
+    ChannelGroup childChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    AtomicBoolean stopping = new AtomicBoolean(false);
     try {
       ChannelHandler channelHandler = ExecThreadBinding.bindFor(true, execController, () ->
         buildHandler(
@@ -170,10 +182,11 @@ public class DefaultRatpackServer implements RatpackServer {
           reloadingState,
           execController,
           inheritedExecController,
-          this::buildUserDefinition
+          this::buildUserDefinition,
+          stopping
         )
       );
-      Channel channel = buildChannel(serverConfig, channelHandler, execController);
+      Channel channel = buildChannel(serverConfig, channelHandler, execController, childChannels);
       InetSocketAddress boundAddress = (InetSocketAddress) channel.localAddress();
 
       // App is now considered running
@@ -183,7 +196,9 @@ public class DefaultRatpackServer implements RatpackServer {
         execController,
         inheritedExecController,
         serverConfig.getSslContext() != null,
-        applicationState
+        applicationState,
+        childChannels,
+        stopping
       );
     } catch (Throwable e) {
       execController.close();
@@ -270,16 +285,17 @@ public class DefaultRatpackServer implements RatpackServer {
     ReloadingState reloadingState,
     ExecController execController,
     boolean inheritedExecController,
-    Factory<DefinitionBuild> definitionBuilder
+    Factory<DefinitionBuild> definitionBuilder,
+    AtomicBoolean stopping
   ) throws Exception {
     if (Objects.requireNonNull(applicationState.definitionBuild).definition.serverConfig.isDevelopment()) {
-      return new ReloadHandler(server, applicationState, reloadingState, impositions, execController, inheritedExecController, definitionBuilder);
+      return new ReloadHandler(server, applicationState, reloadingState, impositions, execController, inheritedExecController, definitionBuilder, stopping);
     } else {
-      return buildAdapter(server, applicationState, reloadingState, impositions, execController, inheritedExecController);
+      return buildAdapter(server, applicationState, reloadingState, impositions, execController, inheritedExecController, stopping);
     }
   }
 
-  private static Channel buildChannel(ServerConfig serverConfig, ChannelHandler handlerAdapter, ExecController execController) throws InterruptedException {
+  private static Channel buildChannel(ServerConfig serverConfig, ChannelHandler handlerAdapter, ExecController execController, ChannelGroup childChannels) throws InterruptedException {
 
     ServerBootstrap serverBootstrap = new ServerBootstrap();
 
@@ -317,6 +333,7 @@ public class DefaultRatpackServer implements RatpackServer {
       .childHandler(new ChannelInitializer<SocketChannel>() {
         @Override
         protected void initChannel(SocketChannel ch) {
+          childChannels.add(ch);
           ChannelPipeline pipeline = ch.pipeline();
 
           Mapping<String, SslContext> sniSslContext = serverConfig.getSslContext();
@@ -372,7 +389,8 @@ public class DefaultRatpackServer implements RatpackServer {
     ReloadingState reloadingState,
     Impositions impositions,
     ExecController execController,
-    boolean inheritedExecController
+    boolean inheritedExecController,
+    AtomicBoolean stopping
   ) throws Exception {
     LOGGER.info("Building registry...");
     applicationState.serverRegistry = buildServerRegistry(
@@ -394,7 +412,7 @@ public class DefaultRatpackServer implements RatpackServer {
 
     applicationState.servicesGraph = new ServicesGraph(applicationState.serverRegistry);
     applicationState.servicesGraph.start(new DefaultEvent(applicationState.serverRegistry, reloadingState.reloading));
-    return new NettyHandlerAdapter(applicationState.serverRegistry, ratpackHandler);
+    return new NettyHandlerAdapter(applicationState.serverRegistry, ratpackHandler, stopping);
   }
 
   private static Registry buildServerRegistry(
@@ -437,10 +455,17 @@ public class DefaultRatpackServer implements RatpackServer {
 
     LOGGER.info("Stopping server...");
 
+    // From here on, no new request may reach the handler chain: requests arriving
+    // on kept-alive connections are rejected, and idle connections are closed
+    // before services stop, so they cannot be dispatched against stopped services.
+    runningState.stopping.set(true);
+
     try {
       if (runningState.channel != null) {
         runningState.channel.close().sync();
       }
+
+      NettyHandlerAdapter.closeIdleChannels(runningState.childChannels);
 
       try {
         shutdownServices(runningState.applicationState, reloadingState);
@@ -539,6 +564,7 @@ public class DefaultRatpackServer implements RatpackServer {
     private final Throttle reloadThrottle = Throttle.ofSize(1);
     private final boolean inheritedExecController;
     private final Factory<DefinitionBuild> definitionBuilder;
+    private final AtomicBoolean stopping;
 
     private ChannelInboundHandlerAdapter inner;
 
@@ -549,7 +575,8 @@ public class DefaultRatpackServer implements RatpackServer {
       Impositions impositions,
       ExecController execController,
       boolean inheritedExecController,
-      Factory<DefinitionBuild> definitionBuilder
+      Factory<DefinitionBuild> definitionBuilder,
+      AtomicBoolean stopping
     ) {
       this.server = server;
       this.applicationState = applicationState;
@@ -558,9 +585,10 @@ public class DefaultRatpackServer implements RatpackServer {
       this.execController = execController;
       this.inheritedExecController = inheritedExecController;
       this.definitionBuilder = definitionBuilder;
+      this.stopping = stopping;
       this.lastServerConfig = Objects.requireNonNull(applicationState.definitionBuild).definition.serverConfig;
       try {
-        this.inner = buildAdapter(server, applicationState, reloadingState, impositions, execController, inheritedExecController);
+        this.inner = buildAdapter(server, applicationState, reloadingState, impositions, execController, inheritedExecController, stopping);
       } catch (Exception e) {
         LOGGER.warn("An error occurred during startup. This will be ignored due to being in development mode.", e);
         this.inner = null;
@@ -608,7 +636,7 @@ public class DefaultRatpackServer implements RatpackServer {
               Blocking.get(() -> {
                   applicationState.definitionBuild = definitionBuilder.create();
                   lastServerConfig = applicationState.definitionBuild.definition.serverConfig;
-                  return buildAdapter(server, applicationState, reloadingState, impositions, execController, inheritedExecController);
+                  return buildAdapter(server, applicationState, reloadingState, impositions, execController, inheritedExecController, stopping);
                 })
                 .wiretap(r -> {
                   if (r.isSuccess()) {
@@ -701,7 +729,7 @@ public class DefaultRatpackServer implements RatpackServer {
 
     private NettyHandlerAdapter buildErrorRenderingAdapter(Throwable e) {
       try {
-        return new NettyHandlerAdapter(applicationState.serverRegistry, context -> context.error(e));
+        return new NettyHandlerAdapter(applicationState.serverRegistry, context -> context.error(e), stopping);
       } catch (Exception e1) {
         throw uncheck(e);
       }

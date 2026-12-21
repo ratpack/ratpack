@@ -65,6 +65,7 @@ public class DefaultResponseTransmitter implements ResponseTransmitter {
   private final HttpRequest nettyRequest;
 
   private final Runnable onRequestFinished;
+  private final AtomicBoolean stopping;
   private List<Action<? super RequestOutcome>> outcomeListeners;
 
   private Instant stopTime;
@@ -81,6 +82,20 @@ public class DefaultResponseTransmitter implements ResponseTransmitter {
     @Nullable RequestBody requestBody,
     Runnable onRequestFinished
   ) {
+    this(responseInitiated, channel, clock, nettyRequest, ratpackRequest, responseHeaders, requestBody, onRequestFinished, new AtomicBoolean(false));
+  }
+
+  public DefaultResponseTransmitter(
+    AtomicBoolean responseInitiated,
+    Channel channel,
+    Clock clock,
+    HttpRequest nettyRequest,
+    Request ratpackRequest,
+    HttpHeaders responseHeaders,
+    @Nullable RequestBody requestBody,
+    Runnable onRequestFinished,
+    AtomicBoolean stopping
+  ) {
     this.responseInitiated = responseInitiated;
     this.channel = channel;
     this.clock = clock;
@@ -90,6 +105,7 @@ public class DefaultResponseTransmitter implements ResponseTransmitter {
     this.nettyRequest = nettyRequest;
     this.isSsl = channel.pipeline().get(SslHandler.class) != null;
     this.onRequestFinished = onRequestFinished;
+    this.stopping = stopping;
   }
 
   private void preSendResponse(HttpResponseStatus responseStatus, ResponseBodyWriter responseBodyWriter, boolean drainRequestBeforeResponse) {
@@ -144,7 +160,7 @@ public class DefaultResponseTransmitter implements ResponseTransmitter {
       boolean responseRequestedConnectionClose = responseHeaders.contains(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE, true);
       boolean requestRequestedConnectionClose = !HttpUtil.isKeepAlive(this.nettyRequest);
 
-      boolean keepAlive = !requestRequestedConnectionClose && !responseRequestedConnectionClose;
+      boolean keepAlive = !requestRequestedConnectionClose && !responseRequestedConnectionClose && !stopping.get();
       if (!keepAlive && !responseRequestedConnectionClose) {
         addConnectionCloseResponseHeader();
       }
@@ -232,7 +248,7 @@ public class DefaultResponseTransmitter implements ResponseTransmitter {
       LOGGER.warn("Error from response body writer", result.cause());
     }
 
-    if (result.isSuccess() && keepAlive) {
+    if (result.isSuccess() && keepAlive && !stopping.get()) {
       onRequestFinished.run();
     } else {
       channel.close();
