@@ -59,7 +59,7 @@ public class DefaultPathBinderBuilder implements PathBinderBuilder {
     }
     addedToken = true;
     tokensBuilder.add(token);
-    pattern.append("(?:(?:^|/)([^/?&#]+))");
+    pattern.append("(?:(?:^|/)([^/?#]+))");
     appendDescriptionSegment(":").append(token);
     return this;
   }
@@ -68,7 +68,7 @@ public class DefaultPathBinderBuilder implements PathBinderBuilder {
     addedOptional = true;
     addedToken = true;
     tokensBuilder.add(token);
-    pattern.append("(?:(?:^|/)([^/?&#]*))?");
+    pattern.append("(?:(?:^|/)([^/?#]*))?");
     appendDescriptionSegment(":").append(token).append("?");
     return this;
   }
