@@ -65,6 +65,8 @@ class TokenPathBinderSpec extends BaseRatpackSpec {
     tokens(":a", "foo%20bar") == [a: "foo bar"]
     tokens(":a", "foo%2Bbar") == [a: "foo+bar"]
     tokens(":a", "foo+bar") == [a: "foo+bar"]
+    tokens(":a", "foo&bar") == [a: "foo&bar"]
+    tokens(":a/:b?", "a&b/c&d") == [a: "a&b", b: "c&d"]
     tokens(":a?", "") == [a: ""]
     tokens(":a?/b", "/b") == [a: ""]
     tokens(":a?/b/:c?", "/b/3") == [a: "", c: "3"]

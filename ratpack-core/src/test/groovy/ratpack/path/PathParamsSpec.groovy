@@ -37,4 +37,17 @@ class PathParamsSpec extends RatpackGroovyDslSpec {
     getText("foo") == "foo"
   }
 
+  def "path params can contain an ampersand"() {
+    when:
+    handlers {
+      get(":a/:b?") {
+        response.send new LinkedHashMap(pathTokens).toString()
+      }
+    }
+
+    then:
+    getText("salt&pepper") == [a: "salt&pepper"].toString()
+    getText("salt&pepper/oil&vinegar?c=1&d=2") == [a: "salt&pepper", b: "oil&vinegar"].toString()
+  }
+
 }
